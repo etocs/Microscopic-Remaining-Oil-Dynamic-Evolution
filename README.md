@@ -15,7 +15,11 @@
 - `dynamic_time_series_preprocess(sequence, target_steps=30)`
   - 线性插值补缺失 → 对齐 30 步 → 每特征 Min-Max 归一化。
 - `pair_modalities(static_features, dynamic_features, similarity_matrix=None)`
-  - 按孔隙结构相似性（可选相似度矩阵）配对动静态样本。
+  - 按孔隙结构相似性（可选相似度矩阵）配对动静态样本。应先按实验划分数据，再在各子集中独立匹配。
+
+**复用训练集范围**：默认按当前序列缩放；跨实验评估时，可将只在训练集上计算的各列最小值、最大值固定传给所有数据集。例如 `dynamic_time_series_preprocess(seq, feature_bounds=(train_min, train_max))`。两者均为长度等于特征数的一维数组。评估集超界值不截断，训练常数列只减去训练值。此参数不会自动划分数据或估计训练集统计量。
+
+渗透率、黏度、压力梯度、监督目标可传标量张量（批内共享）、`(B,)` 或 `(B, 1)`；每个输出保持 `(B, 1)`，避免跨样本广播。
 
 ## 快速开始
 ```python

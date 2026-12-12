@@ -5,6 +5,19 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 
+def _batch_column(value: Tensor, batch: int, name: str) -> Tensor:
+    """Broadcast a shared scalar, never one sample against every other sample."""
+    if value.ndim == 0:
+        return value.expand(batch, 1)
+    if value.ndim == 1:
+        value = value.unsqueeze(-1)
+    if value.shape == (1, 1):
+        return value.expand(batch, 1)
+    if value.shape != (batch, 1):
+        raise ValueError(f"{name} must be scalar, ({batch},) or ({batch}, 1)")
+    return value
+
+
 class CNN3DEncoder(nn.Module):
     """
     3D CNN encoder for static pore structure and remaining-oil morphology.
@@ -145,13 +158,16 @@ class FusionModel(nn.Module):
 
     @staticmethod
     def _darcy_velocity(
-        permeability: Tensor, viscosity: Tensor, pressure_gradient: Tensor
+        permeability: Tensor, viscosity: Tensor, pressure_gradient: Tensor,
+        batch_size: Optional[int] = None,
     ) -> Tensor:
-        """
-        Compute seepage velocity based on Darcy's law v = (K / μ) * ∇P.
-        Shapes are broadcast-safe; inputs are expected to be (batch, 1) or broadcastable
-        to the prediction shape.
-        """
+        """Compute one Darcy estimate per row; scalars are shared across rows."""
+        if batch_size is None:
+            batch_size = max(x.shape[0] if x.ndim else 1
+                             for x in (permeability, viscosity, pressure_gradient))
+        permeability = _batch_column(permeability, batch_size, "permeability")
+        viscosity = _batch_column(viscosity, batch_size, "viscosity")
+        pressure_gradient = _batch_column(pressure_gradient, batch_size, "pressure_gradient")
         return (permeability / (viscosity + 1e-6)) * pressure_gradient
 
     def forward(
@@ -172,7 +188,9 @@ class FusionModel(nn.Module):
         velocity_pred = F.relu(self.velocity_head(fused))
         transition_prob = torch.sigmoid(self.transition_head(fused))
 
-        darcy_velocity = self._darcy_velocity(permeability, viscosity, pressure_gradient)
+        darcy_velocity = self._darcy_velocity(
+            permeability, viscosity, pressure_gradient, batch_size=velocity_pred.shape[0]
+        )
         corrected_velocity = torch.clamp(
             (1 - self.physics_weight) * velocity_pred
             + self.physics_weight * darcy_velocity,
@@ -205,22 +223,19 @@ class PhysicalConstraintLoss(nn.Module):
         viscosity: Tensor,
         pressure_gradient: Tensor,
     ) -> Tensor:
-        device = predictions["velocity"].device
-        loss = torch.tensor(0.0, device=device)
-        if "saturation" in targets:
-            loss = loss + self.mse(predictions["saturation"], targets["saturation"])
-        if "velocity" in targets:
-            loss = loss + self.mse(predictions["velocity"], targets["velocity"])
-        if "transition_prob" in targets:
-            loss = loss + self.mse(
-                predictions["transition_prob"], targets["transition_prob"]
-            )
+        batch = predictions["velocity"].shape[0]
+        velocity = _batch_column(predictions["velocity"], batch, "velocity")
+        loss = velocity.new_zeros(())
+        for key in ("saturation", "velocity", "transition_prob"):
+            if key in targets:
+                prediction = _batch_column(predictions[key], batch, key)
+                target = _batch_column(targets[key], batch, f"target {key}")
+                loss = loss + self.mse(prediction, target)
 
         darcy_velocity = FusionModel._darcy_velocity(
-            permeability, viscosity, pressure_gradient
+            permeability, viscosity, pressure_gradient, batch_size=batch
         )
-        loss_darcy = self.mse(predictions["velocity"], darcy_velocity)
-        return loss + self.lambda_darcy * loss_darcy
+        return loss + self.lambda_darcy * self.mse(velocity, darcy_velocity)
 
 
 def predict_with_model(
