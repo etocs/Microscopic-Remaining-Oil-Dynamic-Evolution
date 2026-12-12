@@ -22,8 +22,12 @@ def static_image_preprocess(
     if volume.ndim != 3:
         raise ValueError("Expected volume with shape (H, W, D)")
 
-    vol = torch.as_tensor(volume, dtype=torch.float32)
-    vol = (vol - vol.mean()) / (vol.std() + 1e-6)
+    if volume.size == 0 or not np.isfinite(volume).all():
+        raise ValueError("Volume must contain finite voxels and be non-empty")
+    vol = torch.as_tensor(np.ascontiguousarray(volume), dtype=torch.float32)
+    # Preserve the default sample standard deviation for ordinary volumes.
+    std = vol.std() if vol.numel() > 1 else vol.new_zeros(())
+    vol = (vol - vol.mean()) / (std + 1e-6)
     if clamp_std is not None:
         vol = torch.clamp(vol, -clamp_std, clamp_std)
 
@@ -43,14 +47,25 @@ def static_image_preprocess(
 def dynamic_time_series_preprocess(
     sequence: Sequence[Sequence[float]],
     target_steps: int = 30,
+    *,
+    feature_bounds: Optional[Tuple[Sequence[float], Sequence[float]]] = None,
 ) -> Tensor:
     """
     Interpolate missing values, align to target_steps, and apply min-max scaling.
 
     Accepts list/array or pandas DataFrame with shape (steps, features).
+    Supply (training_min, training_max) to reuse frozen feature ranges. Out-of-range
+    values remain visible rather than being clipped or refitted on evaluation data.
     """
-    df = pd.DataFrame(sequence).interpolate(method="linear", limit_direction="both")
+    if target_steps < 1:
+        raise ValueError("target_steps must be positive")
+    df = pd.DataFrame(sequence, dtype=np.float32)
+    if df.empty:
+        raise ValueError("At least one step and one feature are required")
+    df = df.interpolate(method="linear", limit_direction="both")
     data = df.to_numpy(dtype=np.float32)
+    if not np.isfinite(data).all():
+        raise ValueError("Each feature needs observations; infinite values are invalid")
     original_steps = data.shape[0]
     if original_steps != target_steps:
         x_orig = np.linspace(0, original_steps - 1, original_steps, dtype=np.float32)
@@ -62,9 +77,19 @@ def dynamic_time_series_preprocess(
             data_interp[:, i] = np.interp(x_new, x_orig, data[:, i])
         data = data_interp
 
-    min_vals = data.min(axis=0, keepdims=True)
-    max_vals = data.max(axis=0, keepdims=True)
-    scaled = (data - min_vals) / (max_vals - min_vals + 1e-6)
+    if feature_bounds is None:
+        min_vals = data.min(axis=0, keepdims=True)
+        max_vals = data.max(axis=0, keepdims=True)
+        scaled = (data - min_vals) / (max_vals - min_vals + 1e-6)
+    else:
+        bounds = np.asarray(feature_bounds, dtype=np.float32)
+        if bounds.shape != (2, data.shape[1]) or not np.isfinite(bounds).all():
+            raise ValueError("feature_bounds requires two finite vectors of feature length")
+        min_vals, max_vals = bounds
+        if np.any(max_vals < min_vals):
+            raise ValueError("Maximum cannot be below minimum")
+        # A constant training feature uses unit scale instead of amplifying drift by 1e6.
+        scaled = (data - min_vals) / np.where(max_vals > min_vals, max_vals - min_vals, 1.0)
     return torch.from_numpy(scaled)
 
 
@@ -86,6 +111,10 @@ def pair_modalities(
         return list(zip(static_list, dynamic_list))
 
     similarity_matrix = np.asarray(similarity_matrix)
+    if similarity_matrix.ndim != 2 or not np.isfinite(similarity_matrix).all():
+        raise ValueError("similarity_matrix must be a finite two-dimensional array")
+    if static_list and not dynamic_list:
+        raise ValueError("No dynamic samples available for matching")
     if similarity_matrix.shape[0] != len(static_list):
         raise ValueError("similarity_matrix row count must equal number of static items")
     if similarity_matrix.shape[1] != len(dynamic_list):
