@@ -1,0 +1,4 @@
+experiment,split,frame,saturation_t,saturation_next,prediction
+demo_A,test,0,0.50,0.45,0.47
+demo_A,test,1,0.45,0.43,0.44
+demo_B,test,0,0.60,0.50,0.54
